@@ -1,0 +1,159 @@
+/*
+Copyright 2024.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	ferretdbv1alpha1 "github.com/vladsf/ferretdb-operator/api/v1alpha1"
+)
+
+const testNamespace = "default"
+
+// lookupFerretDB returns a fresh copy of the test FerretDB resource.
+func lookupFerretDB(ctx context.Context, name string) *ferretdbv1alpha1.FerretDB {
+	ferretdb := &ferretdbv1alpha1.FerretDB{}
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, ferretdb)).To(Succeed())
+	return ferretdb
+}
+
+var _ = Describe("FerretDB controller", func() {
+	ctx := context.Background()
+
+	AfterEach(func() {
+		// Remove all FerretDB resources created by the spec.
+		list := &ferretdbv1alpha1.FerretDBList{}
+		Expect(k8sClient.List(ctx, list)).To(Succeed())
+		for i := range list.Items {
+			Expect(k8sClient.Delete(ctx, &list.Items[i])).To(Succeed())
+		}
+	})
+
+	It("should create a Deployment and a Service for a FerretDB CR", func() {
+		name := "ferretdb-create"
+		ferretdb := &ferretdbv1alpha1.FerretDB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       ferretdbv1alpha1.FerretDBSpec{ContainerPort: 27017},
+		}
+		Expect(k8sClient.Create(ctx, ferretdb)).To(Succeed())
+
+		By("creating a Deployment with the requested port")
+		deploy := &appsv1.Deployment{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+		}).Should(Succeed())
+
+		container := deploy.Spec.Template.Spec.Containers[0]
+		Expect(container.Name).To(Equal("ferretdb"))
+		Expect(container.Image).To(Equal("ferretdb:test"))
+		Expect(container.Ports[0].ContainerPort).To(Equal(int32(27017)))
+		Expect(deploy.Spec.Selector.MatchLabels).To(HaveKeyWithValue("app.kubernetes.io/instance", name))
+		// The image tag must not be part of the immutable selector.
+		Expect(deploy.Spec.Selector.MatchLabels).NotTo(HaveKey("app.kubernetes.io/version"))
+
+		By("creating an owned Service exposing the same port")
+		svc := &corev1.Service{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, svc)).To(Succeed())
+		}).Should(Succeed())
+		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(27017)))
+		Expect(svc.Spec.Selector).To(HaveKeyWithValue("app.kubernetes.io/instance", name))
+
+		By("setting the Service owner reference to the FerretDB CR")
+		Expect(svc.OwnerReferences).To(HaveLen(1))
+		Expect(svc.OwnerReferences[0].Kind).To(Equal("FerretDB"))
+	})
+
+	It("should report WaitingForReady until the Deployment becomes available", func() {
+		name := "ferretdb-ready"
+		ferretdb := &ferretdbv1alpha1.FerretDB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       ferretdbv1alpha1.FerretDBSpec{ContainerPort: 27017},
+		}
+		Expect(k8sClient.Create(ctx, ferretdb)).To(Succeed())
+
+		By("reporting Available=False while no replicas are ready")
+		Eventually(func(g Gomega) {
+			cond := meta.FindStatusCondition(lookupFerretDB(ctx, name).Status.Conditions, "Available")
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(cond.Reason).To(Equal("WaitingForReady"))
+		}).Should(Succeed())
+
+		By("reporting Available=True once the Deployment has ready replicas")
+		deploy := &appsv1.Deployment{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+		}).Should(Succeed())
+		deploy.Status.Replicas = 1
+		deploy.Status.ReadyReplicas = 1
+		Expect(k8sClient.Status().Update(ctx, deploy)).To(Succeed())
+
+		// Nudge the controller: the Deployment status change triggers the Owns watch,
+		// but a CR update guarantees a reconcile in the test environment.
+		ferretdb = lookupFerretDB(ctx, name)
+		ferretdb.Labels = map[string]string{"reconcile-nudge": "1"}
+		Expect(k8sClient.Update(ctx, ferretdb)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			cond := meta.FindStatusCondition(lookupFerretDB(ctx, name).Status.Conditions, "Available")
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		}).Should(Succeed())
+	})
+
+	It("should propagate spec changes to the Deployment and Service", func() {
+		name := "ferretdb-drift"
+		ferretdb := &ferretdbv1alpha1.FerretDB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       ferretdbv1alpha1.FerretDBSpec{ContainerPort: 27017},
+		}
+		Expect(k8sClient.Create(ctx, ferretdb)).To(Succeed())
+
+		deploy := &appsv1.Deployment{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+		}).Should(Succeed())
+
+		By("changing the container port on the CR")
+		ferretdb = lookupFerretDB(ctx, name)
+		ferretdb.Spec.ContainerPort = 27018
+		Expect(k8sClient.Update(ctx, ferretdb)).To(Succeed())
+
+		By("updating the Deployment container port")
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+			g.Expect(deploy.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort).To(Equal(int32(27018)))
+		}).Should(Succeed())
+
+		By("updating the Service port")
+		svc := &corev1.Service{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, svc)).To(Succeed())
+			g.Expect(svc.Spec.Ports[0].Port).To(Equal(int32(27018)))
+		}).Should(Succeed())
+	})
+})

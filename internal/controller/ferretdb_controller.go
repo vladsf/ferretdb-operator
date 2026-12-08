@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -64,6 +66,7 @@ type FerretDBReconciler struct {
 //+kubebuilder:rbac:groups=ferretdb.ferretdb.com,resources=ferretdbs/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=ferretdb.ferretdb.com,resources=ferretdbs/finalizers,verbs=update
 //+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
+//+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 
@@ -122,10 +125,7 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers
 	if !controllerutil.ContainsFinalizer(ferretdb, ferretdbFinalizer) {
 		log.Info("Adding Finalizer for FerretDB")
-		if ok := controllerutil.AddFinalizer(ferretdb, ferretdbFinalizer); !ok {
-			log.Error(err, "Failed to add finalizer into the custom resource")
-			return ctrl.Result{Requeue: true}, nil
-		}
+		controllerutil.AddFinalizer(ferretdb, ferretdbFinalizer)
 
 		if err = r.Update(ctx, ferretdb); err != nil {
 			log.Error(err, "Failed to update custom resource to add finalizer")
@@ -177,10 +177,7 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			}
 
 			log.Info("Removing Finalizer for FerretDB after successfully perform the operations")
-			if ok := controllerutil.RemoveFinalizer(ferretdb, ferretdbFinalizer); !ok {
-				log.Error(err, "Failed to remove finalizer for FerretDB")
-				return ctrl.Result{Requeue: true}, nil
-			}
+			controllerutil.RemoveFinalizer(ferretdb, ferretdbFinalizer)
 
 			if err := r.Update(ctx, ferretdb); err != nil {
 				log.Error(err, "Failed to remove finalizer for FerretDB")
@@ -220,27 +217,141 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 
-		// Deployment created successfully
-		// We will requeue the reconciliation so that we can ensure the state
-		// and move forward for the next operations
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// Deployment created successfully; the Service is reconciled below and
+		// readiness is re-evaluated once the Deployment watch reports progress.
 	} else if err != nil {
 		log.Error(err, "Failed to get Deployment")
 		// Let's return the error for the reconciliation be re-trigged again
 		return ctrl.Result{}, err
-	}
-
-	// The following implementation will update the status
-	meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{Type: typeAvailableFerretDB,
-		Status: metav1.ConditionTrue, Reason: "Reconciling",
-		Message: fmt.Sprintf("Deployment for custom resource (%s) created successfully", ferretdb.Name)})
-
-	if err := r.Status().Update(ctx, ferretdb); err != nil {
-		log.Error(err, "Failed to update FerretDB status")
+	} else if err := r.ensureDeploymentSpec(ctx, ferretdb, found); err != nil {
+		// The Deployment exists: propagate any spec drift (e.g. a changed
+		// containerPort) before evaluating readiness.
 		return ctrl.Result{}, err
 	}
 
+	// Expose the FerretDB container through a Service owned by the CR.
+	if err := r.reconcileService(ctx, ferretdb); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Re-check the Deployment to evaluate readiness. After a create the object
+	// is not in the cache yet, so re-fetch; otherwise reuse the cached copy.
+	if err := r.Get(ctx, types.NamespacedName{Name: ferretdb.Name, Namespace: ferretdb.Namespace}, found); err != nil {
+		log.Error(err, "Failed to re-fetch Deployment for readiness check")
+		return ctrl.Result{}, err
+	}
+
+	var cond metav1.Condition
+	if found.Status.ReadyReplicas > 0 {
+		cond = metav1.Condition{Type: typeAvailableFerretDB,
+			Status: metav1.ConditionTrue, Reason: "Reconciling",
+			Message: fmt.Sprintf("Deployment for custom resource (%s) has %d ready replicas", ferretdb.Name, found.Status.ReadyReplicas)}
+	} else {
+		cond = metav1.Condition{Type: typeAvailableFerretDB,
+			Status: metav1.ConditionFalse, Reason: "WaitingForReady",
+			Message: fmt.Sprintf("Waiting for Deployment (%s/%s) to become available", ferretdb.Namespace, ferretdb.Name)}
+	}
+
+	// Skip the status write when nothing changed, to avoid churning the resource.
+	if existing := meta.FindStatusCondition(ferretdb.Status.Conditions, typeAvailableFerretDB); existing == nil ||
+		existing.Status != cond.Status || existing.Reason != cond.Reason || existing.Message != cond.Message {
+		meta.SetStatusCondition(&ferretdb.Status.Conditions, cond)
+		if err := r.Status().Update(ctx, ferretdb); err != nil {
+			log.Error(err, "Failed to update FerretDB status")
+			return ctrl.Result{}, err
+		}
+	}
+
+	// If the Deployment is not ready yet, poll again shortly; the Owns(Deployment)
+	// watch will also trigger a reconcile as pod status changes.
+	if found.Status.ReadyReplicas == 0 {
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// ensureDeploymentSpec patches the existing Deployment when the desired state
+// derived from the FerretDB CR differs, so that spec changes propagate.
+func (r *FerretDBReconciler) ensureDeploymentSpec(
+	ctx context.Context,
+	ferretdb *ferretdbv1alpha1.FerretDB,
+	found *appsv1.Deployment,
+) error {
+	log := log.FromContext(ctx)
+
+	dep, err := r.deploymentForFerretDB(ferretdb)
+	if err != nil {
+		log.Error(err, "Failed to define desired Deployment resource for FerretDB")
+		return err
+	}
+
+	foundContainer := &found.Spec.Template.Spec.Containers[0]
+	desiredContainer := &dep.Spec.Template.Spec.Containers[0]
+	if foundContainer.Image == desiredContainer.Image &&
+		foundContainer.Command != nil && fmt.Sprint(foundContainer.Command) == fmt.Sprint(desiredContainer.Command) &&
+		fmt.Sprint(foundContainer.Env) == fmt.Sprint(desiredContainer.Env) &&
+		fmt.Sprint(foundContainer.Ports) == fmt.Sprint(desiredContainer.Ports) &&
+		fmt.Sprint(found.Spec.Template.Spec.SecurityContext) == fmt.Sprint(dep.Spec.Template.Spec.SecurityContext) {
+		return nil
+	}
+
+	log.Info("Updating Deployment to match FerretDB spec",
+		"Deployment.Namespace", found.Namespace, "Deployment.Name", found.Name)
+	if err := r.Update(ctx, dep); err != nil {
+		log.Error(err, "Failed to update Deployment",
+			"Deployment.Namespace", found.Namespace, "Deployment.Name", found.Name)
+		return err
+	}
+	return nil
+}
+
+// reconcileService creates or updates the Service that exposes the FerretDB
+// container. The Service is owned by the FerretDB CR so it is garbage-collected.
+func (r *FerretDBReconciler) reconcileService(
+	ctx context.Context,
+	ferretdb *ferretdbv1alpha1.FerretDB,
+) error {
+	log := log.FromContext(ctx)
+
+	selector := labelsForFerretDB(ferretdb.Name)
+
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      ferretdb.Name,
+			Namespace: ferretdb.Namespace,
+		},
+		Spec: corev1.ServiceSpec{
+			Selector: selector,
+			Ports: []corev1.ServicePort{{
+				Name:       "ferretdb",
+				Port:       ferretdb.Spec.ContainerPort,
+				TargetPort: intstr.FromInt32(ferretdb.Spec.ContainerPort),
+			}},
+		},
+	}
+	if err := ctrl.SetControllerReference(ferretdb, svc, r.Scheme); err != nil {
+		return err
+	}
+
+	found := &corev1.Service{}
+	err := r.Get(ctx, types.NamespacedName{Name: ferretdb.Name, Namespace: ferretdb.Namespace}, found)
+	switch {
+	case err != nil && apierrors.IsNotFound(err):
+		log.Info("Creating a new Service",
+			"Service.Namespace", svc.Namespace, "Service.Name", svc.Name)
+		return r.Create(ctx, svc)
+	case err != nil:
+		log.Error(err, "Failed to get Service")
+		return err
+	case found.Spec.Ports[0].Port != ferretdb.Spec.ContainerPort:
+		found.Spec.Ports[0].Port = ferretdb.Spec.ContainerPort
+		found.Spec.Ports[0].TargetPort = intstr.FromInt32(ferretdb.Spec.ContainerPort)
+		log.Info("Updating Service to match FerretDB spec",
+			"Service.Namespace", found.Namespace, "Service.Name", found.Name)
+		return r.Update(ctx, found)
+	}
+	return nil
 }
 
 // finalizeFerretDB will perform the required operations before delete the CR.
@@ -269,6 +380,8 @@ func (r *FerretDBReconciler) doFinalizerOperationsForFerretDB(cr *ferretdbv1alph
 func (r *FerretDBReconciler) deploymentForFerretDB(
 	ferretdb *ferretdbv1alpha1.FerretDB) (*appsv1.Deployment, error) {
 	ls := labelsForFerretDB(ferretdb.Name)
+	podLabels := maps.Clone(ls)
+	podLabels["app.kubernetes.io/version"] = imageTagForFerretDB()
 	var replicas int32 = 1
 
 	// Get the Operand image
@@ -289,7 +402,7 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: ls,
+					Labels: podLabels,
 				},
 				Spec: corev1.PodSpec{
 					// TODO(user): Uncomment the following code to configure the nodeAffinity expression
@@ -365,17 +478,14 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 	return dep, nil
 }
 
-// labelsForFerretDB returns the labels for selecting the resources
+// labelsForFerretDB returns the labels for selecting the resources.
+// These labels MUST remain stable: they are used in the immutable Deployment
+// selector, so never derive them from mutable state such as the image tag.
 // More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/common-labels/
 func labelsForFerretDB(name string) map[string]string {
-	var imageTag string
-	image, err := imageForFerretDB()
-	if err == nil {
-		imageTag = strings.Split(image, ":")[1]
-	}
-	return map[string]string{"app.kubernetes.io/name": "FerretDB",
+	return map[string]string{
+		"app.kubernetes.io/name":       "FerretDB",
 		"app.kubernetes.io/instance":   name,
-		"app.kubernetes.io/version":    imageTag,
 		"app.kubernetes.io/part-of":    "ferretdb-operator",
 		"app.kubernetes.io/created-by": "controller-manager",
 	}
@@ -390,6 +500,19 @@ func imageForFerretDB() (string, error) {
 		return "", fmt.Errorf("Unable to find %s environment variable with the image", imageEnvVar)
 	}
 	return image, nil
+}
+
+// imageTagForFerretDB returns the tag portion of the operand image, falling
+// back to the full image reference (and then "unknown") when no tag is present.
+func imageTagForFerretDB() string {
+	image, err := imageForFerretDB()
+	if err != nil {
+		return "unknown"
+	}
+	if idx := strings.LastIndex(image, ":"); idx != -1 && !strings.Contains(image[idx:], "/") {
+		return image[idx+1:]
+	}
+	return image
 }
 
 // SetupWithManager sets up the controller with the Manager.

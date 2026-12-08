@@ -29,6 +29,9 @@ type FerretDBSpec struct {
 	// Important: Run "make" to regenerate code after modifying this file
 
 	// Port defines the port that will be used to init the container with the image
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:default=27017
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	ContainerPort int32 `json:"containerPort,omitempty"`
 }
