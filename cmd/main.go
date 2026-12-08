@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Command ferretdb-operator is the controller manager for the FerretDB
+// Kubernetes operator.
 package main
 
 import (

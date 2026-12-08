@@ -4,7 +4,8 @@ Kubebuilder-scaffolded Kubernetes operator (Go, controller-runtime) that manages
 
 ## Commands
 
-- `make test` — the full verification step. It runs `manifests generate fmt vet` first, then tests via envtest (`KUBEBUILDER_ASSETS` is set up automatically by downloading k8s 1.27.1 assets into `./bin`). Do not run `go test ./...` bare: envtest tests fail without `KUBEBUILDER_ASSETS`.
+- `make test` — the full verification step. It runs `manifests generate fmt vet` first, then tests via envtest (`KUBEBUILDER_ASSETS` is set up automatically by downloading k8s 1.31.0 assets into `./bin`). Do not run `go test ./...` bare: envtest tests fail without `KUBEBUILDER_ASSETS`.
+- `make lint` — golangci-lint (pinned into `./bin`, config in `.golangci.yml`). Run before `make test`.
 - `make run` — run the controller locally against the cluster in the current kubeconfig context. Also runs `manifests generate fmt vet` first, so it rewrites generated files.
 - `make manifests` — regenerate CRDs/RBAC from `+kubebuilder:` markers into `config/crd/bases` and `config/rbac`.
 - `make generate` — regenerate `zz_generated.deepcopy.go` (deep-copy code). Hand-editing it is pointless.

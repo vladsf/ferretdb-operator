@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package controller implements the reconciliation logic for the FerretDB
+// custom resource.
 package controller
 
 import (
@@ -28,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,6 +45,15 @@ import (
 )
 
 const ferretdbFinalizer = "ferretdb.ferretdb.com/finalizer"
+
+const (
+	// dataVolumeName is the name of the persistent volume mounted into the
+	// FerretDB container when persistence is enabled.
+	dataVolumeName = "data"
+	// dataDir is the mount path of the persistent volume and the directory
+	// FerretDB uses to store its state and SQLite data files.
+	dataDir = "/data"
+)
 
 // Definitions to manage status conditions
 const (
@@ -67,6 +79,7 @@ type FerretDBReconciler struct {
 //+kubebuilder:rbac:groups=ferretdb.ferretdb.com,resources=ferretdbs/finalizers,verbs=update
 //+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 
@@ -102,7 +115,7 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	// Let's just set the status as Unknown when no status are available
-	if ferretdb.Status.Conditions == nil || len(ferretdb.Status.Conditions) == 0 {
+	if len(ferretdb.Status.Conditions) == 0 {
 		meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{Type: typeAvailableFerretDB, Status: metav1.ConditionUnknown, Reason: "Reconciling", Message: "Starting reconciliation"})
 		if err = r.Status().Update(ctx, ferretdb); err != nil {
 			log.Error(err, "Failed to update FerretDB status")
@@ -234,6 +247,12 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
+	// Provision durable storage before the Deployment so the pod can mount it
+	// as soon as it is scheduled.
+	if err := r.reconcilePVC(ctx, ferretdb); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Re-check the Deployment to evaluate readiness. After a create the object
 	// is not in the cache yet, so re-fetch; otherwise reuse the cached copy.
 	if err := r.Get(ctx, types.NamespacedName{Name: ferretdb.Name, Namespace: ferretdb.Namespace}, found); err != nil {
@@ -292,6 +311,9 @@ func (r *FerretDBReconciler) ensureDeploymentSpec(
 		foundContainer.Command != nil && fmt.Sprint(foundContainer.Command) == fmt.Sprint(desiredContainer.Command) &&
 		fmt.Sprint(foundContainer.Env) == fmt.Sprint(desiredContainer.Env) &&
 		fmt.Sprint(foundContainer.Ports) == fmt.Sprint(desiredContainer.Ports) &&
+		fmt.Sprint(foundContainer.VolumeMounts) == fmt.Sprint(desiredContainer.VolumeMounts) &&
+		fmt.Sprint(foundContainer.SecurityContext) == fmt.Sprint(desiredContainer.SecurityContext) &&
+		fmt.Sprint(found.Spec.Template.Spec.Volumes) == fmt.Sprint(dep.Spec.Template.Spec.Volumes) &&
 		fmt.Sprint(found.Spec.Template.Spec.SecurityContext) == fmt.Sprint(dep.Spec.Template.Spec.SecurityContext) {
 		return nil
 	}
@@ -390,6 +412,28 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 		return nil, err
 	}
 
+	// With persistence enabled, FerretDB stores its state and SQLite data
+	// files on the mounted volume; otherwise it runs purely in-memory.
+	command := []string{"/ferretdb", "--handler=sqlite", "--state-dir=-", "--sqlite-url=file:./?mode=memory"}
+	var volumes []corev1.Volume
+	var volumeMounts []corev1.VolumeMount
+	if persistenceEnabled(ferretdb) {
+		command = []string{"/ferretdb", "--handler=sqlite",
+			"--state-dir=" + dataDir, "--sqlite-url=file:" + dataDir + "/?mode=rwc"}
+		volumes = append(volumes, corev1.Volume{
+			Name: dataVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: dataPVCName(ferretdb),
+				},
+			},
+		})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      dataVolumeName,
+			MountPath: dataDir,
+		})
+	}
+
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      ferretdb.Name,
@@ -445,6 +489,7 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 						Image:           image,
 						Name:            "ferretdb",
 						ImagePullPolicy: corev1.PullIfNotPresent,
+						VolumeMounts:    volumeMounts,
 						// Ensure restrictive context for the container
 						// More info: https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
 						SecurityContext: &corev1.SecurityContext{
@@ -463,8 +508,9 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 							Name:  "FERRETDB_LISTEN_ADDR",
 							Value: fmt.Sprintf(":%d", ferretdb.Spec.ContainerPort),
 						}},
-						Command: []string{"/ferretdb", "--handler=sqlite", "--state-dir=-", "--sqlite-url=file:./?mode=memory"},
+						Command: command,
 					}},
+					Volumes: volumes,
 				},
 			},
 		},
@@ -497,7 +543,7 @@ func imageForFerretDB() (string, error) {
 	var imageEnvVar = "FERRETDB_IMAGE"
 	image, found := os.LookupEnv(imageEnvVar)
 	if !found {
-		return "", fmt.Errorf("Unable to find %s environment variable with the image", imageEnvVar)
+		return "", fmt.Errorf("unable to find %s environment variable with the image", imageEnvVar)
 	}
 	return image, nil
 }
@@ -513,6 +559,89 @@ func imageTagForFerretDB() string {
 		return image[idx+1:]
 	}
 	return image
+}
+
+// reconcilePVC creates the PersistentVolumeClaim backing FerretDB when
+// persistence is enabled. The claim is owned by the CR so it is
+// garbage-collected with it. On drift, the claim is only grown: shrinking a
+// PVC is rejected because Kubernetes does not support it.
+func (r *FerretDBReconciler) reconcilePVC(
+	ctx context.Context,
+	ferretdb *ferretdbv1alpha1.FerretDB,
+) error {
+	if !persistenceEnabled(ferretdb) {
+		return nil
+	}
+	log := log.FromContext(ctx)
+
+	desired := ferretdb.Spec.Persistence.Size
+	if desired.IsZero() {
+		// Fall back to the CRD default for clients that bypass API defaults.
+		desired = resource.MustParse("1Gi")
+	}
+
+	found := &corev1.PersistentVolumeClaim{}
+	err := r.Get(ctx, types.NamespacedName{Name: dataPVCName(ferretdb), Namespace: ferretdb.Namespace}, found)
+	switch {
+	case err != nil && apierrors.IsNotFound(err):
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      dataPVCName(ferretdb),
+				Namespace: ferretdb.Namespace,
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: desired},
+				},
+			},
+		}
+		if ferretdb.Spec.Persistence.StorageClassName != nil {
+			pvc.Spec.StorageClassName = ferretdb.Spec.Persistence.StorageClassName
+		}
+		if err := ctrl.SetControllerReference(ferretdb, pvc, r.Scheme); err != nil {
+			return err
+		}
+		log.Info("Creating a new PersistentVolumeClaim",
+			"PersistentVolumeClaim.Namespace", pvc.Namespace, "PersistentVolumeClaim.Name", pvc.Name)
+		return r.Create(ctx, pvc)
+	case err != nil:
+		log.Error(err, "Failed to get PersistentVolumeClaim")
+		return err
+	}
+
+	current := found.Spec.Resources.Requests[corev1.ResourceStorage]
+	if desired.Cmp(current) == 0 {
+		return nil
+	}
+	if found.Status.Phase != corev1.ClaimBound {
+		// The claim has not bound yet, so its spec is immutable. The desired
+		// size is already reflected in the claim spec and will take effect
+		// once the claim binds.
+		log.Info("PersistentVolumeClaim not bound yet; skipping size update",
+			"PersistentVolumeClaim.Namespace", found.Namespace, "PersistentVolumeClaim.Name", found.Name)
+		return nil
+	}
+	if desired.Cmp(current) < 0 {
+		return fmt.Errorf("cannot shrink PersistentVolumeClaim %s/%s from %s to %s: volume size can only be grown",
+			found.Namespace, found.Name, current.String(), desired.String())
+	}
+
+	log.Info("Growing PersistentVolumeClaim",
+		"PersistentVolumeClaim.Namespace", found.Namespace, "PersistentVolumeClaim.Name", found.Name,
+		"from", current.String(), "to", desired.String())
+	found.Spec.Resources.Requests[corev1.ResourceStorage] = desired
+	return r.Update(ctx, found)
+}
+
+// persistenceEnabled reports whether durable storage is requested for the CR.
+func persistenceEnabled(ferretdb *ferretdbv1alpha1.FerretDB) bool {
+	return ferretdb.Spec.Persistence.Enabled
+}
+
+// dataPVCName returns the name of the PersistentVolumeClaim backing the CR.
+func dataPVCName(ferretdb *ferretdbv1alpha1.FerretDB) string {
+	return ferretdb.Name + "-data"
 }
 
 // SetupWithManager sets up the controller with the Manager.

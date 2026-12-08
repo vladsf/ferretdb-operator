@@ -1,4 +1,5 @@
 ## Append samples of your project ##
 resources:
 - ferretdb_v1alpha1_ferretdb.yaml
+- ferretdb_v1alpha1_ferretdb_persistent.yaml
 #+kubebuilder:scaffold:manifestskustomizesamples

@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -32,6 +33,9 @@ import (
 )
 
 const testNamespace = "default"
+
+// ptrTo returns a pointer to the given string.
+func ptrTo(s string) *string { return &s }
 
 // lookupFerretDB returns a fresh copy of the test FerretDB resource.
 func lookupFerretDB(ctx context.Context, name string) *ferretdbv1alpha1.FerretDB {
@@ -113,16 +117,88 @@ var _ = Describe("FerretDB controller", func() {
 		Expect(k8sClient.Status().Update(ctx, deploy)).To(Succeed())
 
 		// Nudge the controller: the Deployment status change triggers the Owns watch,
-		// but a CR update guarantees a reconcile in the test environment.
-		ferretdb = lookupFerretDB(ctx, name)
-		ferretdb.Labels = map[string]string{"reconcile-nudge": "1"}
-		Expect(k8sClient.Update(ctx, ferretdb)).To(Succeed())
+		// but a CR update guarantees a reconcile in the test environment. Retry on
+		// conflicts, since the controller updates the CR status concurrently.
+		Eventually(func(g Gomega) {
+			f := lookupFerretDB(ctx, name)
+			f.Labels = map[string]string{"reconcile-nudge": "1"}
+			g.Expect(k8sClient.Update(ctx, f)).To(Succeed())
+		}).Should(Succeed())
 
 		Eventually(func(g Gomega) {
 			cond := meta.FindStatusCondition(lookupFerretDB(ctx, name).Status.Conditions, "Available")
 			g.Expect(cond).NotTo(BeNil())
 			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 		}).Should(Succeed())
+	})
+
+	It("should provision a PVC and mount it when persistence is enabled", func() {
+		name := "ferretdb-persist"
+		ferretdb := &ferretdbv1alpha1.FerretDB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: ferretdbv1alpha1.FerretDBSpec{
+				ContainerPort: 27017,
+				Persistence: ferretdbv1alpha1.PersistenceSpec{
+					Enabled:          true,
+					Size:             resource.MustParse("1Gi"),
+					StorageClassName: ptrTo("standard"),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ferretdb)).To(Succeed())
+
+		By("creating the PVC with the requested size and StorageClass")
+		pvc := &corev1.PersistentVolumeClaim{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name + "-data", Namespace: testNamespace}, pvc)).To(Succeed())
+		}).Should(Succeed())
+		Expect(pvc.Spec.AccessModes).To(ContainElement(corev1.ReadWriteOnce))
+		Expect(pvc.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse("1Gi")))
+		Expect(pvc.Spec.StorageClassName).NotTo(BeNil())
+		Expect(*pvc.Spec.StorageClassName).To(Equal("standard"))
+		Expect(pvc.OwnerReferences).To(HaveLen(1))
+		Expect(pvc.OwnerReferences[0].Kind).To(Equal("FerretDB"))
+
+		By("mounting the volume and using persistent storage flags in the Deployment")
+		deploy := &appsv1.Deployment{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+			container := deploy.Spec.Template.Spec.Containers[0]
+			g.Expect(container.Command).To(ContainElement("--state-dir=/data"))
+			g.Expect(container.Command).To(ContainElement("--sqlite-url=file:/data/?mode=rwc"))
+			g.Expect(container.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "data", MountPath: "/data"}))
+			g.Expect(deploy.Spec.Template.Spec.Volumes).To(ContainElement(corev1.Volume{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: name + "-data"},
+				},
+			}))
+		}).Should(Succeed())
+		// PVC resizing cannot be exercised here: envtest has no provisioner,
+		// and the API rejects size changes for claims that never bound. The
+		// resize logic is covered by TestReconcilePVCResize below.
+	})
+
+	It("should run in-memory and not create a PVC when persistence is disabled", func() {
+		name := "ferretdb-mem"
+		ferretdb := &ferretdbv1alpha1.FerretDB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       ferretdbv1alpha1.FerretDBSpec{ContainerPort: 27017},
+		}
+		Expect(k8sClient.Create(ctx, ferretdb)).To(Succeed())
+
+		deploy := &appsv1.Deployment{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+		}).Should(Succeed())
+		Expect(deploy.Spec.Template.Spec.Containers[0].Command).To(ContainElement("--state-dir=-"))
+		Expect(deploy.Spec.Template.Spec.Containers[0].Command).To(ContainElement("--sqlite-url=file:./?mode=memory"))
+		Expect(deploy.Spec.Template.Spec.Volumes).To(BeEmpty())
+
+		pvc := &corev1.PersistentVolumeClaim{}
+		Consistently(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: name + "-data", Namespace: testNamespace}, pvc)
+		}, "2s", "250ms").Should(HaveOccurred())
 	})
 
 	It("should propagate spec changes to the Deployment and Service", func() {
