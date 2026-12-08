@@ -49,7 +49,7 @@ func newPVCScheme(t *testing.T) *runtime.Scheme {
 // newTestFerretDB returns a FerretDB CR with persistence enabled at the given size.
 func newTestFerretDB(size string) *ferretdbv1alpha1.FerretDB {
 	return &ferretdbv1alpha1.FerretDB{
-		ObjectMeta: metav1.ObjectMeta{Name: "ferretdb-pvc", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ferretdb-pvc", Namespace: "default", UID: "test-uid"},
 		Spec: ferretdbv1alpha1.FerretDBSpec{
 			ContainerPort: 27017,
 			Persistence: ferretdbv1alpha1.PersistenceSpec{
@@ -60,6 +60,32 @@ func newTestFerretDB(size string) *ferretdbv1alpha1.FerretDB {
 	}
 }
 
+// ownedPVC returns a bound PVC controlled by the test FerretDB resource, as
+// reconcilePVC would have created it.
+func ownedPVC(size string) *corev1.PersistentVolumeClaim {
+	controller := true
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ferretdb-pvc-data",
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "ferretdb.ferretdb.com/v1alpha1",
+				Kind:       "FerretDB",
+				Name:       "ferretdb-pvc",
+				UID:        "test-uid",
+				Controller: &controller,
+			}},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+			},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+}
+
 // TestReconcilePVCResize covers PVC size growth and shrink rejection. These
 // rules cannot be exercised against envtest, which has no storage provisioner
 // and forbids resizing claims that never bound.
@@ -67,16 +93,7 @@ func TestReconcilePVCResize(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("grows a bound claim", func(t *testing.T) {
-		pvc := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: "ferretdb-pvc-data", Namespace: "default"},
-			Spec: corev1.PersistentVolumeClaimSpec{
-				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-				Resources: corev1.VolumeResourceRequirements{
-					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
-				},
-			},
-			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}
+		pvc := ownedPVC("1Gi")
 		c := fake.NewClientBuilder().
 			WithScheme(newPVCScheme(t)).
 			WithStatusSubresource(&corev1.PersistentVolumeClaim{}).
@@ -99,16 +116,7 @@ func TestReconcilePVCResize(t *testing.T) {
 	})
 
 	t.Run("rejects shrinking a bound claim", func(t *testing.T) {
-		pvc := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: "ferretdb-pvc-data", Namespace: "default"},
-			Spec: corev1.PersistentVolumeClaimSpec{
-				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-				Resources: corev1.VolumeResourceRequirements{
-					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")},
-				},
-			},
-			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}
+		pvc := ownedPVC("2Gi")
 		c := fake.NewClientBuilder().
 			WithScheme(newPVCScheme(t)).
 			WithStatusSubresource(&corev1.PersistentVolumeClaim{}).
@@ -132,16 +140,8 @@ func TestReconcilePVCResize(t *testing.T) {
 	})
 
 	t.Run("skips size update for an unbound claim", func(t *testing.T) {
-		pvc := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: "ferretdb-pvc-data", Namespace: "default"},
-			Spec: corev1.PersistentVolumeClaimSpec{
-				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-				Resources: corev1.VolumeResourceRequirements{
-					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
-				},
-			},
-			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
-		}
+		pvc := ownedPVC("1Gi")
+		pvc.Status.Phase = corev1.ClaimPending
 		c := fake.NewClientBuilder().
 			WithScheme(newPVCScheme(t)).
 			WithStatusSubresource(&corev1.PersistentVolumeClaim{}).

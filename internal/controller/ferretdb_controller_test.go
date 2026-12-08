@@ -201,6 +201,55 @@ var _ = Describe("FerretDB controller", func() {
 		}, "2s", "250ms").Should(HaveOccurred())
 	})
 
+	It("should recreate the Service when it is deleted", func() {
+		name := "ferretdb-svc-recreate"
+		ferretdb := &ferretdbv1alpha1.FerretDB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       ferretdbv1alpha1.FerretDBSpec{ContainerPort: 27017},
+		}
+		Expect(k8sClient.Create(ctx, ferretdb)).To(Succeed())
+
+		svc := &corev1.Service{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, svc)).To(Succeed())
+		}).Should(Succeed())
+
+		By("deleting the Service and waiting for the operator to recreate it")
+		Expect(k8sClient.Delete(ctx, svc)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, svc)).To(Succeed())
+			g.Expect(svc.Spec.Ports[0].Port).To(Equal(int32(27017)))
+		}).Should(Succeed())
+	})
+
+	It("should not mutate a Service it does not own", func() {
+		name := "ferretdb-owned"
+		By("pre-creating an unrelated Service with a colliding name")
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: corev1.ServiceSpec{
+				Ports: []corev1.ServicePort{{
+					Name: "other",
+					Port: 9999,
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+
+		ferretdb := &ferretdbv1alpha1.FerretDB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       ferretdbv1alpha1.FerretDBSpec{ContainerPort: 27017},
+		}
+		Expect(k8sClient.Create(ctx, ferretdb)).To(Succeed())
+
+		By("leaving the pre-existing Service untouched")
+		Consistently(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, svc)).To(Succeed())
+			g.Expect(svc.Spec.Ports[0].Port).To(Equal(int32(9999)))
+			g.Expect(svc.OwnerReferences).To(BeEmpty())
+		}, "2s", "250ms").Should(Succeed())
+	})
+
 	It("should propagate spec changes to the Deployment and Service", func() {
 		name := "ferretdb-drift"
 		ferretdb := &ferretdbv1alpha1.FerretDB{
@@ -225,11 +274,25 @@ var _ = Describe("FerretDB controller", func() {
 			g.Expect(deploy.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort).To(Equal(int32(27018)))
 		}).Should(Succeed())
 
+		By("preserving Deployment metadata across the drift update")
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+		deploy.Annotations = map[string]string{"test.example.com/keep": "me"}
+		Expect(k8sClient.Update(ctx, deploy)).To(Succeed())
+
+		ferretdb = lookupFerretDB(ctx, name)
+		ferretdb.Spec.ContainerPort = 27019
+		Expect(k8sClient.Update(ctx, ferretdb)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+			g.Expect(deploy.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort).To(Equal(int32(27019)))
+			g.Expect(deploy.Annotations).To(HaveKeyWithValue("test.example.com/keep", "me"))
+		}).Should(Succeed())
+
 		By("updating the Service port")
 		svc := &corev1.Service{}
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, svc)).To(Succeed())
-			g.Expect(svc.Spec.Ports[0].Port).To(Equal(int32(27018)))
+			g.Expect(svc.Spec.Ports[0].Port).To(Equal(int32(27019)))
 		}).Should(Succeed())
 	})
 })
