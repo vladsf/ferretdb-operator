@@ -1,0 +1,16 @@
+apiVersion: ferretdb.ferretdb.com/v1alpha1
+kind: FerretDB
+metadata:
+  labels:
+    app.kubernetes.io/name: ferretdb
+    app.kubernetes.io/instance: ferretdb-persistent
+    app.kubernetes.io/part-of: ferretdb-operator
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/created-by: ferretdb-operator
+  name: ferretdb-persistent
+spec:
+  containerPort: 27017
+  persistence:
+    enabled: true
+    size: 2Gi
+    # storageClassName: standard

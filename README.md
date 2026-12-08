@@ -72,6 +72,30 @@ If you are editing the API definitions, generate the manifests such as CRs or CR
 make manifests
 ```
 
+### Persistence
+By default, FerretDB runs with in-memory storage: **all data is lost when the pod restarts**.
+To store data durably, enable persistence. The operator then creates a
+`PersistentVolumeClaim` (named `<resource-name>-data`) and mounts it at `/data`:
+
+```yaml
+apiVersion: ferretdb.ferretdb.com/v1alpha1
+kind: FerretDB
+metadata:
+  name: ferretdb-persistent
+spec:
+  containerPort: 27017
+  persistence:
+    enabled: true
+    size: 2Gi                # optional, default 1Gi; can only be grown, never shrunk
+    # storageClassName: standard  # optional; defaults to the cluster StorageClass
+```
+
+The claim can be resized by increasing `size`; shrinking is rejected. Disabling
+persistence again switches the workload back to in-memory storage, and the PVC is
+left in place (and deleted only when the FerretDB resource itself is deleted).
+
+See `config/samples/` for complete examples.
+
 **NOTE:** Run `make --help` for more information on all potential `make` targets
 
 More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)

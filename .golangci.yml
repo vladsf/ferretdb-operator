@@ -1,0 +1,25 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  # "standard" = errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+  enable:
+    - misspell
+    - revive
+    - unconvert
+  exclusions:
+    rules:
+      # Tests commonly ignore returned errors on assertions and cleanup.
+      # Ginkgo/Gomega tests use idiomatic dot-imports.
+      - path: _test\.go
+        linters:
+          - errcheck
+          - revive
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

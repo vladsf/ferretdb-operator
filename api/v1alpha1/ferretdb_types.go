@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -29,8 +30,40 @@ type FerretDBSpec struct {
 	// Important: Run "make" to regenerate code after modifying this file
 
 	// Port defines the port that will be used to init the container with the image
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:default=27017
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	ContainerPort int32 `json:"containerPort,omitempty"`
+
+	// Persistence configures durable storage for FerretDB data. When disabled
+	// (the default), FerretDB runs with in-memory storage and all data is lost
+	// when the pod restarts.
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	// +optional
+	Persistence PersistenceSpec `json:"persistence,omitempty"`
+}
+
+// PersistenceSpec defines the durable storage configuration for FerretDB.
+type PersistenceSpec struct {
+	// Enabled enables durable storage backed by a PersistentVolumeClaim.
+	// When false, FerretDB runs with in-memory storage.
+	// +kubebuilder:default=false
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Size is the requested size of the PersistentVolumeClaim. The claim can
+	// only be grown, not shrunk.
+	// +kubebuilder:default="1Gi"
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	Size resource.Quantity `json:"size,omitempty"`
+
+	// StorageClassName is the name of the StorageClass for the
+	// PersistentVolumeClaim. When unset, the cluster default StorageClass is
+	// used.
+	// +optional
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	StorageClassName *string `json:"storageClassName,omitempty"`
 }
 
 // FerretDBStatus defines the observed state of FerretDB
