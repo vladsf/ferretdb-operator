@@ -200,6 +200,12 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
+	// Provision durable storage before the Deployment so the pod can mount it
+	// as soon as it is scheduled.
+	if err := r.reconcilePVC(ctx, ferretdb); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Check if the deployment already exists, if not create a new one
 	found := &appsv1.Deployment{}
 	err = r.Get(ctx, types.NamespacedName{Name: ferretdb.Name, Namespace: ferretdb.Namespace}, found)
@@ -244,12 +250,6 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// Expose the FerretDB container through a Service owned by the CR.
 	if err := r.reconcileService(ctx, ferretdb); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Provision durable storage before the Deployment so the pod can mount it
-	// as soon as it is scheduled.
-	if err := r.reconcilePVC(ctx, ferretdb); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -320,7 +320,12 @@ func (r *FerretDBReconciler) ensureDeploymentSpec(
 
 	log.Info("Updating Deployment to match FerretDB spec",
 		"Deployment.Namespace", found.Namespace, "Deployment.Name", found.Name)
-	if err := r.Update(ctx, dep); err != nil {
+	// Update the existing object in place so that its metadata (labels,
+	// annotations, owner reference) and ResourceVersion are preserved: the
+	// write stays conflict-safe and does not clobber fields set by other
+	// actors.
+	found.Spec = *dep.Spec.DeepCopy()
+	if err := r.Update(ctx, found); err != nil {
 		log.Error(err, "Failed to update Deployment",
 			"Deployment.Namespace", found.Namespace, "Deployment.Name", found.Name)
 		return err
@@ -366,6 +371,12 @@ func (r *FerretDBReconciler) reconcileService(
 	case err != nil:
 		log.Error(err, "Failed to get Service")
 		return err
+	case !metav1.IsControlledBy(found, ferretdb):
+		// A Service with the same name exists but was not created by this
+		// controller. Never mutate resources we do not own.
+		log.Info("Skipping Service update: not controlled by this FerretDB resource",
+			"Service.Namespace", found.Namespace, "Service.Name", found.Name)
+		return nil
 	case found.Spec.Ports[0].Port != ferretdb.Spec.ContainerPort:
 		found.Spec.Ports[0].Port = ferretdb.Spec.ContainerPort
 		found.Spec.Ports[0].TargetPort = intstr.FromInt32(ferretdb.Spec.ContainerPort)
@@ -608,6 +619,12 @@ func (r *FerretDBReconciler) reconcilePVC(
 	case err != nil:
 		log.Error(err, "Failed to get PersistentVolumeClaim")
 		return err
+	case !metav1.IsControlledBy(found, ferretdb):
+		// A PVC with the same name exists but was not created by this
+		// controller. Never mutate resources we do not own.
+		log.Info("Skipping PersistentVolumeClaim update: not controlled by this FerretDB resource",
+			"PersistentVolumeClaim.Namespace", found.Namespace, "PersistentVolumeClaim.Name", found.Name)
+		return nil
 	}
 
 	current := found.Spec.Resources.Requests[corev1.ResourceStorage]
@@ -651,5 +668,7 @@ func (r *FerretDBReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&ferretdbv1alpha1.FerretDB{}).
 		Owns(&appsv1.Deployment{}).
+		Owns(&corev1.Service{}).
+		Owns(&corev1.PersistentVolumeClaim{}).
 		Complete(r)
 }
