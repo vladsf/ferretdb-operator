@@ -39,6 +39,71 @@ spec:
           spec:
             description: FerretDBSpec defines the desired state of FerretDB
             properties:
+              backend:
+                description: |-
+                  Backend selects the FerretDB image line and storage backend. When
+                  unset (including on resources created before this field existed),
+                  the sqlite backend is used.
+                properties:
+                  postgresql:
+                    description: |-
+                      PostgreSQL configures the PostgreSQL backend. Required when type is
+                      "postgresql".
+                    properties:
+                      secretRef:
+                        description: |-
+                          SecretRef selects a key of a Secret in the same namespace whose value
+                          is the PostgreSQL connection URL. Mutually exclusive with url.
+                        properties:
+                          key:
+                            description: The key of the secret to select from.  Must
+                              be a valid secret key.
+                            type: string
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                          optional:
+                            description: Specify whether the Secret or its key must
+                              be defined
+                            type: boolean
+                        required:
+                        - key
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      url:
+                        description: |-
+                          URL is the PostgreSQL connection URL, for example
+                          postgres://user:password@postgres:5432/ferretdb. Mutually exclusive
+                          with secretRef.
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: exactly one of url or secretRef must be set
+                      rule: (has(self.url) && self.url.size() > 0) != has(self.secretRef)
+                  type:
+                    default: sqlite
+                    description: |-
+                      Type selects the backend: "sqlite" runs FerretDB v1.x with the
+                      embedded SQLite handler (image from FERRETDB_IMAGE), "postgresql"
+                      runs FerretDB v2.x against PostgreSQL with the DocumentDB extension
+                      (image from FERRETDB_POSTGRESQL_IMAGE).
+                    enum:
+                    - sqlite
+                    - postgresql
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: backend.postgresql is required when backend.type is postgresql
+                  rule: self.type != 'postgresql' || has(self.postgresql)
+                - message: backend.type must be postgresql when backend.postgresql
+                    is set
+                  rule: '!has(self.postgresql) || self.type == ''postgresql'''
               containerPort:
                 default: 27017
                 description: Port defines the port that will be used to init the container
@@ -52,6 +117,9 @@ spec:
                   Persistence configures durable storage for FerretDB data. When disabled
                   (the default), FerretDB runs with in-memory storage and all data is lost
                   when the pod restarts.
+
+                  Only supported with the sqlite backend; the postgresql backend stores
+                  data in PostgreSQL, not in a FerretDB-local volume.
                 properties:
                   enabled:
                     default: false
@@ -77,6 +145,10 @@ spec:
                     type: string
                 type: object
             type: object
+            x-kubernetes-validations:
+            - message: persistence is only supported with the sqlite backend
+              rule: '!has(self.persistence.enabled) || !self.persistence.enabled ||
+                !has(self.backend.type) || self.backend.type == ''sqlite'''
           status:
             description: FerretDBStatus defines the observed state of FerretDB
             properties:

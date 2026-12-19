@@ -1,0 +1,25 @@
+apiVersion: ferretdb.ferretdb.com/v1alpha1
+kind: FerretDB
+metadata:
+  labels:
+    app.kubernetes.io/name: ferretdb
+    app.kubernetes.io/instance: ferretdb-postgresql
+    app.kubernetes.io/part-of: ferretdb-operator
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/created-by: ferretdb-operator
+  name: ferretdb-postgresql
+spec:
+  containerPort: 27017
+  backend:
+    # postgresql runs FerretDB v2.x against PostgreSQL with the DocumentDB
+    # extension. The PostgreSQL server (for example the
+    # ghcr.io/ferretdb/postgres-documentdb image, CloudNativePG or StackGres)
+    # is not managed by this operator and must exist already.
+    type: postgresql
+    postgresql:
+      # Either set the connection URL inline ...
+      url: postgres://user:password@postgres:5432/ferretdb
+      # ... or reference a Secret key holding it:
+      # secretRef:
+      #   name: ferretdb-postgresql
+      #   key: url

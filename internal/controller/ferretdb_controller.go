@@ -20,6 +20,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -28,6 +29,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -39,12 +41,32 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	ferretdbv1alpha1 "github.com/vladsf/ferretdb-operator/api/v1alpha1"
 )
 
 const ferretdbFinalizer = "ferretdb.ferretdb.com/finalizer"
+
+const (
+	// ferretdbBinary is the path of the FerretDB binary inside both the v1
+	// and v2 operand images.
+	ferretdbBinary = "/ferretdb"
+	// listenAddrEnvVar configures the MongoDB protocol listen address in
+	// both v1 and v2 images.
+	listenAddrEnvVar = "FERRETDB_LISTEN_ADDR"
+	// postgresURLEnvVar configures the PostgreSQL connection URL in v2
+	// images.
+	postgresURLEnvVar = "FERRETDB_POSTGRESQL_URL"
+
+	// sqliteImageEnvVar holds the FerretDB v1.x image used by the sqlite
+	// backend.
+	sqliteImageEnvVar = "FERRETDB_IMAGE"
+	// postgreSQLImageEnvVar holds the FerretDB v2.x image used by the
+	// postgresql backend.
+	postgreSQLImageEnvVar = "FERRETDB_POSTGRESQL_IMAGE"
+)
 
 const (
 	// dataVolumeName is the name of the persistent volume mounted into the
@@ -59,9 +81,21 @@ const (
 const (
 	// typeAvailableFerretDB represents the status of the Deployment reconciliation
 	typeAvailableFerretDB = "Available"
-	// typeDegradedFerretDB represents the status used when the custom resource is deleted and the finalizer operations are must to occur.
+	// typeDegradedFerretDB reports storage problems the user must resolve,
+	// such as a rejected PVC shrink request or a claim this controller
+	// does not own.
 	typeDegradedFerretDB = "Degraded"
 )
+
+// PVCReconcileError marks PVC problems that only the user can resolve, so
+// that Reconcile can surface them as a Degraded status condition and a
+// Warning event instead of failing silently in the controller logs.
+type PVCReconcileError struct {
+	Reason  string
+	Message string
+}
+
+func (e *PVCReconcileError) Error() string { return e.Message }
 
 // FerretDBReconciler reconciles a FerretDB object
 type FerretDBReconciler struct {
@@ -76,11 +110,11 @@ type FerretDBReconciler struct {
 
 //+kubebuilder:rbac:groups=ferretdb.ferretdb.com,resources=ferretdbs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=ferretdb.ferretdb.com,resources=ferretdbs/status,verbs=get;update;patch
-//+kubebuilder:rbac:groups=ferretdb.ferretdb.com,resources=ferretdbs/finalizers,verbs=update
 //+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -116,7 +150,7 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// Let's just set the status as Unknown when no status are available
 	if len(ferretdb.Status.Conditions) == 0 {
-		meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{Type: typeAvailableFerretDB, Status: metav1.ConditionUnknown, Reason: "Reconciling", Message: "Starting reconciliation"})
+		meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{Type: typeAvailableFerretDB, Status: metav1.ConditionUnknown, Reason: "Reconciling", Message: "Starting reconciliation", ObservedGeneration: ferretdb.Generation})
 		if err = r.Status().Update(ctx, ferretdb); err != nil {
 			log.Error(err, "Failed to update FerretDB status")
 			return ctrl.Result{}, err
@@ -133,77 +167,58 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
-	// Let's add a finalizer. Then, we can define some operations which should
-	// occurs before the custom resource to be deleted.
-	// More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers
-	if !controllerutil.ContainsFinalizer(ferretdb, ferretdbFinalizer) {
-		log.Info("Adding Finalizer for FerretDB")
-		controllerutil.AddFinalizer(ferretdb, ferretdbFinalizer)
-
-		if err = r.Update(ctx, ferretdb); err != nil {
-			log.Error(err, "Failed to update custom resource to add finalizer")
-			return ctrl.Result{}, err
-		}
-	}
-
-	// Check if the FerretDB instance is marked to be deleted, which is
-	// indicated by the deletion timestamp being set.
-	isFerretDBMarkedToBeDeleted := ferretdb.GetDeletionTimestamp() != nil
-	if isFerretDBMarkedToBeDeleted {
+	// Owned resources (Deployment, Service, PVC) are garbage-collected through
+	// owner references, so no cleanup work is needed on deletion. Older
+	// versions of the operator added a finalizer; strip it if it is still
+	// present so deletion can complete.
+	if ferretdb.GetDeletionTimestamp() != nil {
 		if controllerutil.ContainsFinalizer(ferretdb, ferretdbFinalizer) {
-			log.Info("Performing Finalizer Operations for FerretDB before delete CR")
-
-			// Let's add here an status "Downgrade" to define that this resource begin its process to be terminated.
-			meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{Type: typeDegradedFerretDB,
-				Status: metav1.ConditionUnknown, Reason: "Finalizing",
-				Message: fmt.Sprintf("Performing finalizer operations for the custom resource: %s in namespace: %s", ferretdb.Name, ferretdb.Namespace)})
-
-			if err := r.Status().Update(ctx, ferretdb); err != nil {
-				log.Error(err, "Failed to update FerretDB status")
-				return ctrl.Result{}, err
-			}
-
-			// Perform all operations required before remove the finalizer and allow
-			// the Kubernetes API to remove the custom resource.
-			r.doFinalizerOperationsForFerretDB(ferretdb)
-
-			// TODO(user): If you add operations to the doFinalizerOperationsForFerretDB method
-			// then you need to ensure that all worked fine before deleting and updating the Downgrade status
-			// otherwise, you should requeue here.
-
-			// Re-fetch the ferretdb Custom Resource before update the status
-			// so that we have the latest state of the resource on the cluster and we will avoid
-			// raise the issue "the object has been modified, please apply
-			// your changes to the latest version and try again" which would re-trigger the reconciliation
-			if err := r.Get(ctx, req.NamespacedName, ferretdb); err != nil {
-				log.Error(err, "Failed to re-fetch ferretdb")
-				return ctrl.Result{}, err
-			}
-
-			meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{Type: typeDegradedFerretDB,
-				Status: metav1.ConditionTrue, Reason: "Finalizing",
-				Message: fmt.Sprintf("Finalizer operations for custom resource %s name were successfully accomplished", ferretdb.Name)})
-
-			if err := r.Status().Update(ctx, ferretdb); err != nil {
-				log.Error(err, "Failed to update FerretDB status")
-				return ctrl.Result{}, err
-			}
-
-			log.Info("Removing Finalizer for FerretDB after successfully perform the operations")
+			log.Info("Removing legacy finalizer from FerretDB")
 			controllerutil.RemoveFinalizer(ferretdb, ferretdbFinalizer)
-
-			if err := r.Update(ctx, ferretdb); err != nil {
-				log.Error(err, "Failed to remove finalizer for FerretDB")
-				return ctrl.Result{}, err
-			}
+			return ctrl.Result{}, r.Update(ctx, ferretdb)
 		}
 		return ctrl.Result{}, nil
 	}
 
 	// Provision durable storage before the Deployment so the pod can mount it
-	// as soon as it is scheduled.
+	// as soon as it is scheduled. Failures that only the user can resolve
+	// (shrink request, foreign claim collision) are reported as a Degraded
+	// condition and a Warning event; reconciliation keeps retrying until the
+	// spec or the claim changes.
 	if err := r.reconcilePVC(ctx, ferretdb); err != nil {
+		var pvcErr *PVCReconcileError
+		if errors.As(err, &pvcErr) {
+			meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{
+				Type:               typeDegradedFerretDB,
+				Status:             metav1.ConditionTrue,
+				Reason:             pvcErr.Reason,
+				Message:            pvcErr.Message,
+				ObservedGeneration: ferretdb.Generation,
+			})
+			if err := r.Status().Update(ctx, ferretdb); err != nil {
+				log.Error(err, "Failed to update FerretDB status")
+				return ctrl.Result{}, err
+			}
+			if r.Recorder != nil {
+				r.Recorder.Event(ferretdb, "Warning", pvcErr.Reason, pvcErr.Message)
+			}
+		}
 		return ctrl.Result{}, err
+	}
+
+	// Storage is healthy again: clear any stale Degraded condition so the
+	// status does not keep reporting a resolved problem.
+	if meta.RemoveStatusCondition(&ferretdb.Status.Conditions, typeDegradedFerretDB) {
+		if err := r.Status().Update(ctx, ferretdb); err != nil {
+			log.Error(err, "Failed to update FerretDB status")
+			return ctrl.Result{}, err
+		}
+		// Re-fetch so the object carries the latest resourceVersion for the
+		// status updates below.
+		if err := r.Get(ctx, req.NamespacedName, ferretdb); err != nil {
+			log.Error(err, "Failed to re-fetch ferretdb")
+			return ctrl.Result{}, err
+		}
 	}
 
 	// Check if the deployment already exists, if not create a new one
@@ -211,14 +226,15 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	err = r.Get(ctx, types.NamespacedName{Name: ferretdb.Name, Namespace: ferretdb.Namespace}, found)
 	if err != nil && apierrors.IsNotFound(err) {
 		// Define a new deployment
-		dep, err := r.deploymentForFerretDB(ferretdb)
+		dep, err := r.deploymentForFerretDB(ctx, ferretdb)
 		if err != nil {
 			log.Error(err, "Failed to define new Deployment resource for FerretDB")
 
 			// The following implementation will update the status
 			meta.SetStatusCondition(&ferretdb.Status.Conditions, metav1.Condition{Type: typeAvailableFerretDB,
 				Status: metav1.ConditionFalse, Reason: "Reconciling",
-				Message: fmt.Sprintf("Failed to create Deployment for the custom resource (%s): (%s)", ferretdb.Name, err)})
+				Message:            fmt.Sprintf("Failed to create Deployment for the custom resource (%s): (%s)", ferretdb.Name, err),
+				ObservedGeneration: ferretdb.Generation})
 
 			if err := r.Status().Update(ctx, ferretdb); err != nil {
 				log.Error(err, "Failed to update FerretDB status")
@@ -264,11 +280,13 @@ func (r *FerretDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if found.Status.ReadyReplicas > 0 {
 		cond = metav1.Condition{Type: typeAvailableFerretDB,
 			Status: metav1.ConditionTrue, Reason: "Reconciling",
-			Message: fmt.Sprintf("Deployment for custom resource (%s) has %d ready replicas", ferretdb.Name, found.Status.ReadyReplicas)}
+			Message:            fmt.Sprintf("Deployment for custom resource (%s) has %d ready replicas", ferretdb.Name, found.Status.ReadyReplicas),
+			ObservedGeneration: ferretdb.Generation}
 	} else {
 		cond = metav1.Condition{Type: typeAvailableFerretDB,
 			Status: metav1.ConditionFalse, Reason: "WaitingForReady",
-			Message: fmt.Sprintf("Waiting for Deployment (%s/%s) to become available", ferretdb.Namespace, ferretdb.Name)}
+			Message:            fmt.Sprintf("Waiting for Deployment (%s/%s) to become available", ferretdb.Namespace, ferretdb.Name),
+			ObservedGeneration: ferretdb.Generation}
 	}
 
 	// Skip the status write when nothing changed, to avoid churning the resource.
@@ -299,22 +317,16 @@ func (r *FerretDBReconciler) ensureDeploymentSpec(
 ) error {
 	log := log.FromContext(ctx)
 
-	dep, err := r.deploymentForFerretDB(ferretdb)
+	dep, err := r.deploymentForFerretDB(ctx, ferretdb)
 	if err != nil {
 		log.Error(err, "Failed to define desired Deployment resource for FerretDB")
 		return err
 	}
 
-	foundContainer := &found.Spec.Template.Spec.Containers[0]
-	desiredContainer := &dep.Spec.Template.Spec.Containers[0]
-	if foundContainer.Image == desiredContainer.Image &&
-		foundContainer.Command != nil && fmt.Sprint(foundContainer.Command) == fmt.Sprint(desiredContainer.Command) &&
-		fmt.Sprint(foundContainer.Env) == fmt.Sprint(desiredContainer.Env) &&
-		fmt.Sprint(foundContainer.Ports) == fmt.Sprint(desiredContainer.Ports) &&
-		fmt.Sprint(foundContainer.VolumeMounts) == fmt.Sprint(desiredContainer.VolumeMounts) &&
-		fmt.Sprint(foundContainer.SecurityContext) == fmt.Sprint(desiredContainer.SecurityContext) &&
-		fmt.Sprint(found.Spec.Template.Spec.Volumes) == fmt.Sprint(dep.Spec.Template.Spec.Volumes) &&
-		fmt.Sprint(found.Spec.Template.Spec.SecurityContext) == fmt.Sprint(dep.Spec.Template.Spec.SecurityContext) {
+	// Compare the full desired spec against the found one so that any drift
+	// (ports, volumes, probes, labels, ...) is detected without maintaining a
+	// hand-picked field list.
+	if equality.Semantic.DeepEqual(found.Spec, dep.Spec) {
 		return nil
 	}
 
@@ -387,63 +399,128 @@ func (r *FerretDBReconciler) reconcileService(
 	return nil
 }
 
-// finalizeFerretDB will perform the required operations before delete the CR.
-func (r *FerretDBReconciler) doFinalizerOperationsForFerretDB(cr *ferretdbv1alpha1.FerretDB) {
-	// TODO(user): Add the cleanup steps that the operator
-	// needs to do before the CR can be deleted. Examples
-	// of finalizers include performing backups and deleting
-	// resources that are not owned by this CR, like a PVC.
-
-	// Note: It is not recommended to use finalizers with the purpose of delete resources which are
-	// created and managed in the reconciliation. These ones, such as the Deployment created on this reconcile,
-	// are defined as depended of the custom resource. See that we use the method ctrl.SetControllerReference.
-	// to set the ownerRef which means that the Deployment will be deleted by the Kubernetes API.
-	// More info: https://kubernetes.io/docs/tasks/administer-cluster/use-cascading-deletion/
-
-	// The following implementation will raise an event
-	if r.Recorder != nil {
-		r.Recorder.Event(cr, "Warning", "Deleting",
-			fmt.Sprintf("Custom Resource %s is being deleted from the namespace %s",
-				cr.Name,
-				cr.Namespace))
-	}
-}
-
 // deploymentForFerretDB returns a FerretDB Deployment object
 func (r *FerretDBReconciler) deploymentForFerretDB(
+	ctx context.Context,
 	ferretdb *ferretdbv1alpha1.FerretDB) (*appsv1.Deployment, error) {
 	ls := labelsForFerretDB(ferretdb.Name)
 	podLabels := maps.Clone(ls)
-	podLabels["app.kubernetes.io/version"] = imageTagForFerretDB()
-	var replicas int32 = 1
 
-	// Get the Operand image
-	image, err := imageForFerretDB()
-	if err != nil {
-		return nil, err
-	}
-
-	// With persistence enabled, FerretDB stores its state and SQLite data
-	// files on the mounted volume; otherwise it runs purely in-memory.
-	command := []string{"/ferretdb", "--handler=sqlite", "--state-dir=-", "--sqlite-url=file:./?mode=memory"}
+	var image string
+	var env []corev1.EnvVar
 	var volumes []corev1.Volume
 	var volumeMounts []corev1.VolumeMount
-	if persistenceEnabled(ferretdb) {
-		command = []string{"/ferretdb", "--handler=sqlite",
-			"--state-dir=" + dataDir, "--sqlite-url=file:" + dataDir + "/?mode=rwc"}
-		volumes = append(volumes, corev1.Volume{
-			Name: dataVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-					ClaimName: dataPVCName(ferretdb),
+	var podAnnotations map[string]string
+
+	// With the sqlite backend, FerretDB v1.x stores its state and SQLite data
+	// files either in memory or on the mounted volume. With the postgresql
+	// backend, FerretDB v2.x stores data in PostgreSQL with the DocumentDB
+	// extension and needs no local volume.
+	switch backendType(ferretdb) {
+	case ferretdbv1alpha1.BackendPostgreSQL:
+		var err error
+		if image, err = imageFromEnv(postgreSQLImageEnvVar); err != nil {
+			return nil, err
+		}
+		podLabels["app.kubernetes.io/version"] = imageTagForFerretDB(image)
+
+		switch ref := ferretdb.Spec.Backend.PostgreSQL.SecretRef; {
+		case ref != nil:
+			env = append(env, corev1.EnvVar{
+				Name: postgresURLEnvVar,
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: ref.Name},
+						Key:                  ref.Key,
+					},
 				},
-			},
-		})
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{
-			Name:      dataVolumeName,
-			MountPath: dataDir,
+			})
+			if secret := r.referencedPostURLSecret(ctx, ferretdb); secret != nil {
+				// Roll the pod when the Secret changes; env from secretKeyRef
+				// does not restart pods by itself.
+				podAnnotations = map[string]string{
+					postgresURLSecretAnnotation: secret.ResourceVersion,
+				}
+			}
+		default:
+			env = append(env, corev1.EnvVar{
+				Name:  postgresURLEnvVar,
+				Value: ferretdb.Spec.Backend.PostgreSQL.URL,
+			})
+		}
+	default:
+		var err error
+		if image, err = imageFromEnv(sqliteImageEnvVar); err != nil {
+			return nil, err
+		}
+		podLabels["app.kubernetes.io/version"] = imageTagForFerretDB(image)
+
+		command := []string{ferretdbBinary, "--handler=sqlite", "--state-dir=-", "--sqlite-url=file:./?mode=memory"}
+		if persistenceEnabled(ferretdb) {
+			command = []string{ferretdbBinary, "--handler=sqlite",
+				"--state-dir=" + dataDir, "--sqlite-url=file:" + dataDir + "/?mode=rwc"}
+			volumes = append(volumes, corev1.Volume{
+				Name: dataVolumeName,
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+						ClaimName: dataPVCName(ferretdb),
+					},
+				},
+			})
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{
+				Name:      dataVolumeName,
+				MountPath: dataDir,
+			})
+		}
+
+		return r.deploymentFor(ferretdb, deploymentParams{
+			Labels:       podLabels,
+			Image:        image,
+			Command:      command,
+			Env:          env,
+			Volumes:      volumes,
+			VolumeMounts: volumeMounts,
 		})
 	}
+
+	return r.deploymentFor(ferretdb, deploymentParams{
+		Labels:       podLabels,
+		Annotations:  podAnnotations,
+		Image:        image,
+		Command:      []string{ferretdbBinary},
+		Env:          env,
+		Volumes:      volumes,
+		VolumeMounts: volumeMounts,
+	})
+}
+
+// deploymentParams carries the backend-specific pieces of the FerretDB pod.
+type deploymentParams struct {
+	// Labels are the pod template labels (must include the selector labels).
+	Labels map[string]string
+	// Annotations are the pod template annotations, e.g. the referenced
+	// Secret's resource version.
+	Annotations map[string]string
+	// Image is the operand image reference.
+	Image string
+	// Command runs the FerretDB binary with backend-specific flags.
+	Command []string
+	// Env holds backend-specific environment variables; the listen address
+	// is appended by the builder.
+	Env          []corev1.EnvVar
+	Volumes      []corev1.Volume
+	VolumeMounts []corev1.VolumeMount
+}
+
+// deploymentFor builds the Deployment from the backend-specific params.
+func (r *FerretDBReconciler) deploymentFor(ferretdb *ferretdbv1alpha1.FerretDB, params deploymentParams) (*appsv1.Deployment, error) {
+	var replicas int32 = 1
+	ls := labelsForFerretDB(ferretdb.Name)
+
+	env := append(params.Env, corev1.EnvVar{
+		Name:  listenAddrEnvVar,
+		Value: fmt.Sprintf(":%d", ferretdb.Spec.ContainerPort),
+	})
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -457,7 +534,8 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: podLabels,
+					Labels:      params.Labels,
+					Annotations: params.Annotations,
 				},
 				Spec: corev1.PodSpec{
 					// TODO(user): Uncomment the following code to configure the nodeAffinity expression
@@ -497,10 +575,10 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 						},
 					},
 					Containers: []corev1.Container{{
-						Image:           image,
+						Image:           params.Image,
 						Name:            "ferretdb",
 						ImagePullPolicy: corev1.PullIfNotPresent,
-						VolumeMounts:    volumeMounts,
+						VolumeMounts:    params.VolumeMounts,
 						// Ensure restrictive context for the container
 						// More info: https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
 						SecurityContext: &corev1.SecurityContext{
@@ -515,13 +593,31 @@ func (r *FerretDBReconciler) deploymentForFerretDB(
 							ContainerPort: ferretdb.Spec.ContainerPort,
 							Name:          "ferretdb",
 						}},
-						Env: []corev1.EnvVar{{
-							Name:  "FERRETDB_LISTEN_ADDR",
-							Value: fmt.Sprintf(":%d", ferretdb.Spec.ContainerPort),
-						}},
-						Command: command,
+						// Probe the listen port so "Available" reflects FerretDB
+						// actually accepting connections, not just the container
+						// process running.
+						ReadinessProbe: &corev1.Probe{
+							ProbeHandler: corev1.ProbeHandler{
+								TCPSocket: &corev1.TCPSocketAction{
+									Port: intstr.FromInt32(ferretdb.Spec.ContainerPort),
+								},
+							},
+							InitialDelaySeconds: 5,
+							PeriodSeconds:       10,
+						},
+						LivenessProbe: &corev1.Probe{
+							ProbeHandler: corev1.ProbeHandler{
+								TCPSocket: &corev1.TCPSocketAction{
+									Port: intstr.FromInt32(ferretdb.Spec.ContainerPort),
+								},
+							},
+							InitialDelaySeconds: 15,
+							PeriodSeconds:       20,
+						},
+						Env:     env,
+						Command: params.Command,
 					}},
-					Volumes: volumes,
+					Volumes: params.Volumes,
 				},
 			},
 		},
@@ -548,28 +644,46 @@ func labelsForFerretDB(name string) map[string]string {
 	}
 }
 
-// imageForFerretDB gets the Operand image which is managed by this controller
-// from the FERRETDB_IMAGE environment variable defined in the config/manager/manager.yaml
-func imageForFerretDB() (string, error) {
-	var imageEnvVar = "FERRETDB_IMAGE"
-	image, found := os.LookupEnv(imageEnvVar)
-	if !found {
-		return "", fmt.Errorf("unable to find %s environment variable with the image", imageEnvVar)
+// imageFromEnv gets an operand image from the given environment variable
+// defined in the config/manager/manager.yaml.
+func imageFromEnv(envVar string) (string, error) {
+	image, found := os.LookupEnv(envVar)
+	if !found || image == "" {
+		return "", fmt.Errorf("unable to find %s environment variable with the image", envVar)
 	}
 	return image, nil
 }
 
-// imageTagForFerretDB returns the tag portion of the operand image, falling
-// back to the full image reference (and then "unknown") when no tag is present.
-func imageTagForFerretDB() string {
-	image, err := imageForFerretDB()
-	if err != nil {
+// imageTagForFerretDB returns the tag portion of an operand image, falling
+// back to the full image reference (and then "unknown") when no tag is
+// present.
+func imageTagForFerretDB(image string) string {
+	if image == "" {
 		return "unknown"
 	}
 	if idx := strings.LastIndex(image, ":"); idx != -1 && !strings.Contains(image[idx:], "/") {
 		return image[idx+1:]
 	}
 	return image
+}
+
+// referencedPostURLSecret returns the Secret holding the PostgreSQL
+// connection URL for the CR, or nil when the CR uses an inline URL or the
+// Secret cannot be read. Errors are logged and ignored: the Deployment will
+// surface the missing credential via the secretKeyRef.
+func (r *FerretDBReconciler) referencedPostURLSecret(
+	ctx context.Context,
+	ferretdb *ferretdbv1alpha1.FerretDB,
+) *corev1.Secret {
+	pg := ferretdb.Spec.Backend.PostgreSQL
+	if pg == nil || pg.SecretRef == nil {
+		return nil
+	}
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Name: pg.SecretRef.Name, Namespace: ferretdb.Namespace}, secret); err != nil {
+		return nil
+	}
+	return secret
 }
 
 // reconcilePVC creates the PersistentVolumeClaim backing FerretDB when
@@ -580,7 +694,9 @@ func (r *FerretDBReconciler) reconcilePVC(
 	ctx context.Context,
 	ferretdb *ferretdbv1alpha1.FerretDB,
 ) error {
-	if !persistenceEnabled(ferretdb) {
+	if !persistenceEnabled(ferretdb) || backendType(ferretdb) != ferretdbv1alpha1.BackendSQLite {
+		// Persistence only applies to the sqlite backend; CEL validation
+		// rejects persistence on the postgresql backend, but stay safe here.
 		return nil
 	}
 	log := log.FromContext(ctx)
@@ -621,10 +737,16 @@ func (r *FerretDBReconciler) reconcilePVC(
 		return err
 	case !metav1.IsControlledBy(found, ferretdb):
 		// A PVC with the same name exists but was not created by this
-		// controller. Never mutate resources we do not own.
-		log.Info("Skipping PersistentVolumeClaim update: not controlled by this FerretDB resource",
+		// controller. Never mount or mutate resources we do not own: the
+		// Deployment would otherwise write FerretDB data into it.
+		log.Info("Refusing to use PersistentVolumeClaim not controlled by this FerretDB resource",
 			"PersistentVolumeClaim.Namespace", found.Namespace, "PersistentVolumeClaim.Name", found.Name)
-		return nil
+		return &PVCReconcileError{
+			Reason: "ForeignPVC",
+			Message: fmt.Sprintf("PersistentVolumeClaim %s/%s exists but is not controlled by this resource; "+
+				"delete or rename it so the operator can provision its own claim (%s)",
+				found.Namespace, found.Name, dataPVCName(ferretdb)),
+		}
 	}
 
 	current := found.Spec.Resources.Requests[corev1.ResourceStorage]
@@ -640,8 +762,11 @@ func (r *FerretDBReconciler) reconcilePVC(
 		return nil
 	}
 	if desired.Cmp(current) < 0 {
-		return fmt.Errorf("cannot shrink PersistentVolumeClaim %s/%s from %s to %s: volume size can only be grown",
-			found.Namespace, found.Name, current.String(), desired.String())
+		return &PVCReconcileError{
+			Reason: "ShrinkRejected",
+			Message: fmt.Sprintf("cannot shrink PersistentVolumeClaim %s/%s from %s to %s: volume size can only be grown",
+				found.Namespace, found.Name, current.String(), desired.String()),
+		}
 	}
 
 	log.Info("Growing PersistentVolumeClaim",
@@ -661,14 +786,76 @@ func dataPVCName(ferretdb *ferretdbv1alpha1.FerretDB) string {
 	return ferretdb.Name + "-data"
 }
 
+// backendType reports the effective backend for the CR. An unset type
+// (including resources created before the field existed) means sqlite.
+func backendType(ferretdb *ferretdbv1alpha1.FerretDB) ferretdbv1alpha1.BackendType {
+	if ferretdb.Spec.Backend.Type == ferretdbv1alpha1.BackendPostgreSQL {
+		return ferretdbv1alpha1.BackendPostgreSQL
+	}
+	return ferretdbv1alpha1.BackendSQLite
+}
+
+// postgresURLSecretIndex is the field index used to find FerretDB resources
+// referencing a Secret for their PostgreSQL connection URL.
+const postgresURLSecretIndex = "spec.backend.postgresql.secretRef.name"
+
+// postgresURLSecretAnnotation is set on the pod template to the resource
+// version of the referenced Secret, so URL rotations roll the pod.
+const postgresURLSecretAnnotation = "ferretdb.ferretdb.com/postgresql-url-secret-resource-version"
+
+// mapSecretToFerretDBs enqueues reconcile requests for every FerretDB CR
+// whose PostgreSQL connection URL comes from the given Secret.
+func (r *FerretDBReconciler) mapSecretToFerretDBs(
+	ctx context.Context,
+	obj client.Object,
+) []ctrl.Request {
+	log := log.FromContext(ctx)
+
+	secret, ok := obj.(*corev1.Secret)
+	if !ok {
+		return nil
+	}
+	list := &ferretdbv1alpha1.FerretDBList{}
+	if err := r.List(ctx, list,
+		client.InNamespace(secret.Namespace),
+		client.MatchingFields{postgresURLSecretIndex: secret.Name},
+	); err != nil {
+		log.Error(err, "Failed to list FerretDB resources referencing Secret",
+			"Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
+		return nil
+	}
+	requests := make([]ctrl.Request, 0, len(list.Items))
+	for i := range list.Items {
+		requests = append(requests, ctrl.Request{NamespacedName: types.NamespacedName{
+			Name:      list.Items[i].Name,
+			Namespace: list.Items[i].Namespace,
+		}})
+	}
+	return requests
+}
+
 // SetupWithManager sets up the controller with the Manager.
 // Note that the Deployment will be also watched in order to ensure its
 // desirable state on the cluster
 func (r *FerretDBReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Index FerretDB CRs by the Secret holding their PostgreSQL connection
+	// URL so Secret changes can be mapped back to reconcile requests.
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &ferretdbv1alpha1.FerretDB{},
+		postgresURLSecretIndex, func(o client.Object) []string {
+			fr := o.(*ferretdbv1alpha1.FerretDB)
+			if fr.Spec.Backend.PostgreSQL == nil || fr.Spec.Backend.PostgreSQL.SecretRef == nil {
+				return nil
+			}
+			return []string{fr.Spec.Backend.PostgreSQL.SecretRef.Name}
+		}); err != nil {
+		return err
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&ferretdbv1alpha1.FerretDB{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapSecretToFerretDBs)).
 		Complete(r)
 }

@@ -78,8 +78,12 @@ spec:
             drop:
               - "ALL"
         env:
+        # FerretDB v1.x image used by the sqlite backend (spec.backend.type=sqlite).
         - name: FERRETDB_IMAGE
-          value: ghcr.io/ferretdb/ferretdb:latest
+          value: ghcr.io/ferretdb/ferretdb:1.24
+        # FerretDB v2.x image used by the postgresql backend (spec.backend.type=postgresql).
+        - name: FERRETDB_POSTGRESQL_IMAGE
+          value: ghcr.io/ferretdb/ferretdb:2.7.0
         livenessProbe:
           httpGet:
             path: /healthz

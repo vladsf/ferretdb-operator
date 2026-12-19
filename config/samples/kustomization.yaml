@@ -2,4 +2,5 @@
 resources:
 - ferretdb_v1alpha1_ferretdb.yaml
 - ferretdb_v1alpha1_ferretdb_persistent.yaml
+- ferretdb_v1alpha1_ferretdb_postgresql.yaml
 #+kubebuilder:scaffold:manifestskustomizesamples

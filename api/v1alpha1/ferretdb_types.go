@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -24,7 +25,22 @@ import (
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
+// BackendType selects the FerretDB image line and storage backend.
+type BackendType string
+
+const (
+	// BackendSQLite runs FerretDB v1.x with the embedded SQLite handler.
+	// Data is stored either in memory or on a PersistentVolumeClaim.
+	BackendSQLite BackendType = "sqlite"
+
+	// BackendPostgreSQL runs FerretDB v2.x backed by PostgreSQL with the
+	// DocumentDB extension. Durability is provided by the PostgreSQL
+	// backend, not by a FerretDB-local volume.
+	BackendPostgreSQL BackendType = "postgresql"
+)
+
 // FerretDBSpec defines the desired state of FerretDB
+// +kubebuilder:validation:XValidation:rule="!has(self.persistence.enabled) || !self.persistence.enabled || !has(self.backend.type) || self.backend.type == 'sqlite'",message="persistence is only supported with the sqlite backend"
 type FerretDBSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -36,12 +52,58 @@ type FerretDBSpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	ContainerPort int32 `json:"containerPort,omitempty"`
 
+	// Backend selects the FerretDB image line and storage backend. When
+	// unset (including on resources created before this field existed),
+	// the sqlite backend is used.
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	// +optional
+	Backend BackendSpec `json:"backend,omitempty"`
+
 	// Persistence configures durable storage for FerretDB data. When disabled
 	// (the default), FerretDB runs with in-memory storage and all data is lost
 	// when the pod restarts.
+	//
+	// Only supported with the sqlite backend; the postgresql backend stores
+	// data in PostgreSQL, not in a FerretDB-local volume.
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	// +optional
 	Persistence PersistenceSpec `json:"persistence,omitempty"`
+}
+
+// BackendSpec configures which FerretDB image line runs and where data lives.
+// +kubebuilder:validation:XValidation:rule="self.type != 'postgresql' || has(self.postgresql)",message="backend.postgresql is required when backend.type is postgresql"
+// +kubebuilder:validation:XValidation:rule="!has(self.postgresql) || self.type == 'postgresql'",message="backend.type must be postgresql when backend.postgresql is set"
+type BackendSpec struct {
+	// Type selects the backend: "sqlite" runs FerretDB v1.x with the
+	// embedded SQLite handler (image from FERRETDB_IMAGE), "postgresql"
+	// runs FerretDB v2.x against PostgreSQL with the DocumentDB extension
+	// (image from FERRETDB_POSTGRESQL_IMAGE).
+	// +kubebuilder:validation:Enum=sqlite;postgresql
+	// +kubebuilder:default=sqlite
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	Type BackendType `json:"type,omitempty"`
+
+	// PostgreSQL configures the PostgreSQL backend. Required when type is
+	// "postgresql".
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	// +optional
+	PostgreSQL *PostgreSQLBackendSpec `json:"postgresql,omitempty"`
+}
+
+// PostgreSQLBackendSpec configures the PostgreSQL/DocumentDB backend used by
+// FerretDB v2.x.
+// +kubebuilder:validation:XValidation:rule="(has(self.url) && self.url.size() > 0) != has(self.secretRef)",message="exactly one of url or secretRef must be set"
+type PostgreSQLBackendSpec struct {
+	// URL is the PostgreSQL connection URL, for example
+	// postgres://user:password@postgres:5432/ferretdb. Mutually exclusive
+	// with secretRef.
+	// +optional
+	URL string `json:"url,omitempty"`
+
+	// SecretRef selects a key of a Secret in the same namespace whose value
+	// is the PostgreSQL connection URL. Mutually exclusive with url.
+	// +optional
+	SecretRef *corev1.SecretKeySelector `json:"secretRef,omitempty"`
 }
 
 // PersistenceSpec defines the durable storage configuration for FerretDB.
