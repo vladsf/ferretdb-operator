@@ -57,8 +57,9 @@ func TestControllers(t *testing.T) {
 var _ = BeforeSuite(func() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
 
-	// The controller reads the operand image from the environment.
+	// The controller reads the operand images from the environment.
 	os.Setenv("FERRETDB_IMAGE", "ferretdb:test")
+	os.Setenv("FERRETDB_POSTGRESQL_IMAGE", "ferretdb:test-v2")
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{

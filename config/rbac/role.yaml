@@ -26,6 +26,7 @@ rules:
   - ""
   resources:
   - pods
+  - secrets
   verbs:
   - get
   - list
@@ -66,12 +67,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - ferretdb.ferretdb.com
-  resources:
-  - ferretdbs/finalizers
-  verbs:
-  - update
 - apiGroups:
   - ferretdb.ferretdb.com
   resources:
